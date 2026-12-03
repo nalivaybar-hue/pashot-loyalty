@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>ПАШОТ — Карта гостя</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    :root {
+      --bg: #121212;
+      --card: #1C1C1E;
+      --card-elev: #252528;
+      --milk: #F5F2EB;
+      --muted: #9E9B95;
+      --accent: #D97736;
+      --accent-soft: rgba(217, 119, 54, 0.16);
+      --border: rgba(245, 242, 235, 0.08);
+      --ok: #4CAF50;
+      --err: #E05A47;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    body {
+      background: var(--bg);
+      color: var(--milk);
+      font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif;
+      padding: 16px 16px 96px;
+      line-height: 1.45;
+    }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+    .brand { font-size: 13px; letter-spacing: 2px; font-weight: 700; color: var(--accent); text-transform: uppercase; }
+    .subbrand { font-size: 11px; color: var(--muted); }
+    .badge { background: var(--card-elev); border: 1px solid var(--border); padding: 6px 10px; border-radius: 999px; font-size: 12px; color: var(--milk); }
+    .card {
+      background: linear-gradient(145deg, #222225, #18181A);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 20px;
+      margin-bottom: 14px;
+    }
+    .guest-name { font-size: 22px; font-weight: 700; margin-bottom: 4px; }
+    .card-code { font-size: 13px; color: var(--muted); letter-spacing: 1px; }
+    .stamps-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 18px 0 12px; }
+    .stamp {
+      aspect-ratio: 1;
+      border-radius: 14px;
+      border: 1px dashed rgba(245, 242, 235, 0.25);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 15px; font-weight: 700; color: var(--muted);
+    }
+    .stamp.filled { background: var(--accent); border: none; color: #121212; }
+    .stamp.gift { border: 1px solid var(--accent); color: var(--accent); }
+    .stamp.gift.ready { background: var(--milk); color: #121212; }
+    .progress-note { font-size: 14px; color: var(--milk); font-weight: 500; }
+    .qr-wrap {
+      background: var(--milk);
+      padding: 16px;
+      border-radius: 18px;
+      display: flex; flex-direction: column; align-items: center;
+      margin: 14px 0 6px;
+    }
+    .qr-hint { font-size: 12px; color: var(--muted); text-align: center; }
+    h2 { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
+    .btn {
+      width: 100%; padding: 14px; border: none; border-radius: 14px;
+      background: var(--accent); color: #121212; font-weight: 700; font-size: 15px;
+      cursor: pointer; margin-top: 8px;
+    }
+    .btn.secondary { background: var(--card-elev); color: var(--milk); border: 1px solid var(--border); }
+    .btn.ok { background: var(--ok); color: #121212; }
+    input, textarea, select {
+      width: 100%; background: var(--bg); border: 1px solid var(--border);
+      color: var(--milk); padding: 12px; border-radius: 12px; font-size: 14px; margin-bottom: 10px;
+    }
+    .row { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
+    .row:last-child { border-bottom: none; }
+    .nav {
+      position: fixed; bottom: 0; left: 0; right: 0;
+      background: rgba(18, 18, 18, 0.95); backdrop-filter: blur(12px);
+      border-top: 1px solid var(--border);
+      display: flex; justify-content: space-around; padding: 10px 6px 18px;
+    }
+    .nav button {
+      background: none; border: none; color: var(--muted); font-size: 12px; font-weight: 600;
+      display: flex; flex-direction: column; align-items: center; gap: 4px; cursor: pointer;
+    }
+    .nav button.active { color: var(--accent); }
+    .screen { display: none; }
+    .screen.active { display: block; }
+    .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .stat-box { background: var(--bg); padding: 12px; border-radius: 14px; border: 1px solid var(--border); }
+    .stat-val { font-size: 22px; font-weight: 700; color: var(--accent); }
+    .stat-lbl { font-size: 12px; color: var(--muted); }
+    .toast {
+      position: fixed; top: 14px; left: 16px; right: 16px; padding: 12px 16px;
+      border-radius: 14px; background: var(--card-elev); border: 1px solid var(--accent);
+      font-size: 14px; z-index: 99; display: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="toast" class="toast"></div>
+
+  <div class="header">
+    <div>
+      <div class="brand">ПАШОТ — ВКУСНО ЗДЕСЬ</div>
+      <div class="subbrand">г. Анапа, ул. Горького, 6</div>
+    </div>
+    <div id="roleBadge" class="badge">Карта гостя</div>
+  </div>
+
+  <!-- Экран 1: Карта гостя + QR -->
+  <div id="scr-card" class="screen active">
+    <div id="consentBanner" class="card" style="display:none;">
+      <h2>Согласие на бонусы и рассылки</h2>
+      <p style="font-size:13px; color:var(--muted); margin-bottom:10px;">
+        Разрешите кафе «ПАШОТ» присылать персональные подарки и напоминания о визитах.
+      </p>
+      <button class="btn" onclick="saveConsent(true)">Согласен получать бонусы</button>
+      <button class="btn secondary" onclick="saveConsent(false)">Только карта без рассылок</button>
+    </div>
+
+    <div class="card">
+      <div class="guest-name" id="guestName">Загрузка...</div>
+      <div class="card-code" id="cardCode">PSH-000000</div>
+      <div class="stamps-grid" id="stampsGrid"></div>
+      <div class="progress-note" id="progressNote"></div>
+    </div>
+
+    <div class="card">
+      <h2>Ваш динамический QR-код</h2>
+      <div class="qr-wrap">
+        <div id="qrcode"></div>
+      </div>
+      <div class="qr-hint">Обновляется автоматически каждые 30 секунд. Покажите бариста при заказе кофе с собой.</div>
+    </div>
+  </div>
+
+  <!-- Экран 2: Подарки, история и правила -->
+  <div id="scr-info" class="screen">
+    <div class="card">
+      <h2>Ваш подарок</h2>
+      <div id="giftBox" style="font-size:15px;"></div>
+    </div>
+    <div class="card">
+      <h2>Правила программы</h2>
+      <p id="rulesBox" style="font-size:14px; color:var(--muted);"></p>
+    </div>
+    <div class="card">
+      <h2>История операций</h2>
+      <div id="historyList"></div>
+    </div>
+  </div>
+
+  <!-- Экран 3: Кабинет сотрудника (бариста / официант) -->
+  <div id="scr-staff" class="screen">
+    <div class="card">
+      <h2>Сканер QR-кода гостя</h2>
+      <div id="reader" style="width:100%; border-radius:14px; overflow:hidden;"></div>
+      <button class="btn secondary" onclick="startScanner()">Включить камеру</button>
+    </div>
+
+    <div class="card" id="manualSearchBox">
+      <h2>Поиск карты гостя</h2>
+      <input id="lookupInput" placeholder="Код карты (PSH-...) или имя гостя" />
+      <button class="btn secondary" onclick="lookupGuest(document.getElementById('lookupInput').value)">Найти карту</button>
+    </div>
+
+    <div class="card" id="foundGuestCard" style="display:none;">
+      <h2 id="fgName">Гость</h2>
+      <p id="fgInfo" style="font-size:14px; color:var(--muted); margin-bottom:10px;"></p>
+      <input id="receiptInput" placeholder="Номер чека (для защиты от дублей)" />
+      <button class="btn" onclick="staffDo('add_stamp')">+ Начислить 1 штамп (кофе с собой)</button>
+      <button class="btn ok" id="redeemBtn" style="display:none;" onclick="staffDo('redeem_gift')">🎁 Выдать 6-й кофе в подарок</button>
+    </div>
+  </div>
+
+  <!-- Экран 4: Кабинет владельца -->
+  <div id="scr-owner" class="screen">
+    <div class="card">
+      <h2>Показатели программы</h2>
+      <div class="stat-grid" id="metricsGrid"></div>
+    </div>
+
+    <div class="card">
+      <h2>Корректировка штампов гостя</h2>
+      <input id="adjGuestId" placeholder="Telegram ID гостя" />
+      <input id="adjDelta" type="number" placeholder="Изменение (например: 1 или -1)" />
+      <input id="adjReason" placeholder="Причина (обязательно)" />
+      <button class="btn" onclick="ownerAdjust()">Применить корректировку</button>
+    </div>
+
+    <div class="card">
+      <h2>Сотрудники смены</h2>
+      <input id="stfId" placeholder="Telegram ID сотрудника" />
+      <input id="stfName" placeholder="Имя сотрудника" />
+      <select id="stfRole">
+        <option value="barista">Бариста</option>
+        <option value="waiter">Официант</option>
+      </select>
+      <button class="btn" onclick="ownerAddStaff()">Сохранить сотрудника</button>
+      <div id="staffList" style="margin-top:10px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>Настройки программы и «Скучаем»</h2>
+      <input id="cfgStamps" type="number" placeholder="Штампов до подарка (5)" />
+      <input id="cfgGift" placeholder="Название подарка" />
+      <textarea id="cfgRules" rows="3" placeholder="Правила программы"></textarea>
+      <input id="cfgMissDays" type="number" placeholder="Дней отсутствия до сообщения «Скучаем»" />
+      <textarea id="cfgMissText" rows="4" placeholder="Текст сообщения «Скучаем»"></textarea>
+      <button class="btn" onclick="ownerSaveSettings()">Сохранить настройки</button>
+    </div>
+
+    <div class="card">
+      <h2>Рассылка согласившимся гостям</h2>
+      <textarea id="bcText" rows="3" placeholder="Текст сообщения для гостей"></textarea>
+      <button class="btn" onclick="ownerBroadcast()">Отправить рассылку</button>
+    </div>
+
+    <div class="card">
+      <h2>Журнал операций</h2>
+      <div id="ownerLogs"></div>
+    </div>
+  </div>
+
+  <div class="nav" id="bottomNav">
+    <button class="active" onclick="showTab('scr-card', this)">Карта и QR</button>
+    <button onclick="showTab('scr-info', this)">Подарки и история</button>
+    <button id="navStaff" style="display:none;" onclick="showTab('scr-staff', this)">Сотрудник</button>
+    <button id="navOwner" style="display:none;" onclick="showTab('scr-owner', this)">Владелец</button>
+  </div>
+
+  <script>
+    const tg = window.Telegram.WebApp;
+    tg.ready();
+    tg.expand();
+
+    let state = null;
+    let foundGuest = null;
+    let lastQrNonce = "";
+    let qrObj = null;
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      setTimeout(() => { el.style.display = "none"; }, 3200);
+    }
+
+    async function api(path, method = "GET", body = null) {
+      const opts = {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Telegram-Init-Data": tg.initData || ""
+        }
+      };
+      if (body) opts.body = JSON.stringify(body);
+      const res = await fetch(path, opts);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Ошибка запроса");
+      return data;
+    }
+
+    function renderQR(token) {
+      const box = document.getElementById("qrcode");
+      box.innerHTML = "";
+      qrObj = new QRCode(box, { text: token, width: 190, height: 190, colorDark: "#121212", colorLight: "#F5F2EB" });
+    }
+
+    async function loadMe() {
+      try {
+        state = await api("/api/me");
+        const u = state.user;
+        const req = state.settings.stamps_required;
+
+        document.getElementById("guestName").textContent = u.name;
+        document.getElementById("cardCode").textContent = `${u.card_code} • ID: ${u.tg_id}`;
+        if (u.consent_marketing === null) document.getElementById("consentBanner").style.display = "block";
+
+        const grid = document.getElementById("stampsGrid");
+        grid.innerHTML = "";
+        for (let i = 1; i <= req; i++) {
+          const d = document.createElement("div");
+          d.className = "stamp" + (i <= u.stamps ? " filled" : "");
+          d.textContent = i <= u.stamps ? "☕" : i;
+          grid.appendChild(d);
+        }
+        const giftCell = document.createElement("div");
+        const ready = u.stamps >= req;
+        giftCell.className = "stamp gift" + (ready ? " ready" : "");
+        giftCell.textContent = "🎁";
+        grid.appendChild(giftCell);
+
+        document.getElementById("progressNote").textContent = ready
+          ? "🎉 Подарок доступен! Покажите QR-код бариста для получения 6-го кофе."
+          : `Накоплено ${u.stamps} из ${req}. До подарка осталось: ${req - u.stamps} кофе с собой.`;
+
+        document.getElementById("giftBox").textContent = ready
+          ? `✅ Доступно сейчас: ${state.settings.gift_title}`
+          : `${state.settings.gift_title} (осталось штампов: ${req - u.stamps})`;
+
+        document.getElementById("rulesBox").textContent = state.settings.rules_text;
+
+        const hList = document.getElementById("historyList");
+        hList.innerHTML = state.history.length
+          ? state.history.map(h => `<div class="row"><span>${h.reason || h.action_type} (${h.staff_name})</span><b>${h.delta > 0 ? "+" + h.delta : h.delta}</b></div>`).join("")
+          : "<div style='color:var(--muted);font-size:13px;'>Пока нет операций</div>";
+
+        renderQR(state.qr_token);
+
+        if (state.role !== "guest") {
+          document.getElementById("navStaff").style.display = "flex";
+          document.getElementById("roleBadge").textContent =
+            state.role === "owner" ? "Владелец" : state.role === "barista" ? "Бариста" : "Официант";
+          if (state.role === "barista") {
+            document.getElementById("manualSearchBox").style.display = "none";
+          }
+        }
+        if (state.role === "owner") {
+          document.getElementById("navOwner").style.display = "flex";
+          document.getElementById("cfgStamps").value = state.settings.stamps_required;
+          document.getElementById("cfgGift").value = state.settings.gift_title;
+          document.getElementById("cfgRules").value = state.settings.rules_text;
+          document.getElementById("cfgMissDays").value = state.settings.miss_days;
+          document.getElementById("cfgMissText").value = state.settings.miss_text;
+          loadOwnerDashboard();
+        }
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    setInterval(async () => {
+      try {
+        const res = await api("/api/qr");
+        renderQR(res.qr_token);
+      } catch (_) {}
+    }, 30000);
+
+    async function saveConsent(val) {
+      await api("/api/consent", "POST", { consent: val });
+      document.getElementById("consentBanner").style.display = "none";
+      toast("Выбор сохранён");
+    }
+
+    function showTab(id, btn) {
+      document.querySelectorAll(".screen").forEach(s => s.classList.remove("active"));
+      document.querySelectorAll(".nav button").forEach(b => b.classList.remove("active"));
+      document.getElementById(id).classList.add("active");
+      btn.classList.add("active");
+    }
+
+    function startScanner() {
+      const scanner = new Html5Qrcode("reader");
+      scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: 220 }, (decoded) => {
+        scanner.stop();
+        lookupGuest(decoded);
+      }).catch(err => toast("Ошибка камеры: " + err));
+    }
+
+    async function lookupGuest(q) {
+      try {
+        lastQrNonce = q.startsWith("PSH:") ? q.split(":")[3] : "";
+        const res = await api("/api/staff/lookup", "POST", { query: q });
+        foundGuest = res.guest;
+        document.getElementById("foundGuestCard").style.display = "block";
+        document.getElementById("fgName").textContent = `${foundGuest.name} (${foundGuest.card_code})`;
+        document.getElementById("fgInfo").textContent = `Штампов: ${foundGuest.stamps} из ${foundGuest.stamps_required}`;
+        document.getElementById("redeemBtn").style.display = foundGuest.gift_available ? "block" : "none";
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    async function staffDo(action) {
+      if (!foundGuest) return;
+      try {
+        const res = await api("/api/staff/action", "POST", {
+          guest_tg_id: foundGuest.tg_id,
+          action,
+          receipt_ref: document.getElementById("receiptInput").value,
+          qr_nonce: lastQrNonce
+        });
+        toast(res.message);
+        document.getElementById("foundGuestCard").style.display = "none";
+        document.getElementById("receiptInput").value = "";
+        loadMe();
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    async function loadOwnerDashboard() {
+      const d = await api("/api/owner/dashboard");
+      const m = d.metrics;
+      document.getElementById("metricsGrid").innerHTML = `
+        <div class="stat-box"><div class="stat-val">${m.total_guests}</div><div class="stat-lbl">Всего гостей</div></div>
+        <div class="stat-box"><div class="stat-val">${m.active_cards}</div><div class="stat-lbl">Активных карт</div></div>
+        <div class="stat-box"><div class="stat-val">${m.new_week} / ${m.new_month}</div><div class="stat-lbl">Новых (нед / мес)</div></div>
+        <div class="stat-box"><div class="stat-val">${m.loyal_guests}</div><div class="stat-lbl">Постоянных (3+ штампа)</div></div>
+        <div class="stat-box"><div class="stat-val">${m.total_stamps}</div><div class="stat-lbl">Выдано штампов</div></div>
+        <div class="stat-box"><div class="stat-val">${m.total_gifts}</div><div class="stat-lbl">Выдано подарков</div></div>
+        <div class="stat-box"><div class="stat-val">${m.avg_frequency}</div><div class="stat-lbl">Визитов на гостя</div></div>
+        <div class="stat-box"><div class="stat-val">${m.returned_after_miss}/${m.miss_sent_total}</div><div class="stat-lbl">Вернулись «Скучаем»</div></div>
+      `;
+      document.getElementById("staffList").innerHTML = d.staff.map(s =>
+        `<div class="row"><span>${s.full_name} (${s.role}) • ID ${s.tg_id}</span><span>${s.active ? "Активен" : "Откл."}</span></div>`
+      ).join("");
+      document.getElementById("ownerLogs").innerHTML = d.logs.map(l =>
+        `<div class="row"><span>${l.first_name} (${l.card_code}) — ${l.reason || l.action_type} [${l.staff_name}]</span><b>${l.delta}</b></div>`
+      ).join("");
+    }
+
+    async function ownerAddStaff() {
+      try {
+        await api("/api/owner/staff", "POST", {
+          tg_id: Number(document.getElementById("stfId").value),
+          full_name: document.getElementById("stfName").value,
+          role: document.getElementById("stfRole").value,
+          active: true
+        });
+        toast("Сотрудник сохранён");
+        loadOwnerDashboard();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function ownerAdjust() {
+      try {
+        await api("/api/owner/adjust", "POST", {
+          guest_tg_id: Number(document.getElementById("adjGuestId").value),
+          delta: Number(document.getElementById("adjDelta").value),
+          reason: document.getElementById("adjReason").value
+        });
+        toast("Баланс гостя скорректирован");
+        loadOwnerDashboard();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function ownerSaveSettings() {
+      try {
+        await api("/api/owner/settings", "POST", {
+          stamps_required: Number(document.getElementById("cfgStamps").value),
+          gift_title: document.getElementById("cfgGift").value,
+          rules_text: document.getElementById("cfgRules").value,
+          miss_days: Number(document.getElementById("cfgMissDays").value),
+          miss_text: document.getElementById("cfgMissText").value
+        });
+        toast("Настройки обновлены");
+      } catch (e) { toast(e.message); }
+    }
+
+    async function ownerBroadcast() {
+      try {
+        const res = await api("/api/owner/broadcast", "POST", { text: document.getElementById("bcText").value });
+        toast(`Отправлено гостям: ${res.sent}`);
+      } catch (e) { toast(e.message); }
+    }
+
+    loadMe();
+  </script>
+</body>
+</html>
