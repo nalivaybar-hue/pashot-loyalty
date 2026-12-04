@@ -304,11 +304,15 @@ async def lifespan(app: FastAPI):
     global pool, bot
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
     await init_db()
-    dp.include_router(router)
+       dp.include_router(router)
+
+    print("TOKEN EXISTS:", bool(BOT_TOKEN))
+    print("TOKEN LENGTH:", len(BOT_TOKEN))
+    print("TOKEN COLONS:", BOT_TOKEN.count(":"))
+
     bot = Bot(token=BOT_TOKEN)
     polling_task = asyncio.create_task(dp.start_polling(bot))
-    worker_task = asyncio.create_task(miss_you_worker())
-    yield
+    worker_task = asyncio.create_task(miss_you_worker())    yield
     polling_task.cancel()
     worker_task.cancel()
     await bot.session.close()
