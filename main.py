@@ -532,12 +532,27 @@ dp.include_router(router)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global pool, bot
+      global pool, bot, BOT_TOKEN
 
     polling_task = None
     worker_task = None
 
     try:
+        raw_token = os.environ.get("BOT_TOKEN")
+        BOT_TOKEN = (raw_token or "").strip()
+
+        logger.info(
+            "TOKEN CHECK: exists=%s, length=%s, colons=%s",
+            raw_token is not None,
+            len(BOT_TOKEN),
+            BOT_TOKEN.count(":")
+        )
+
+        logger.info(
+            "TOKEN ENV NAMES: %s",
+            sorted(k for k in os.environ if "TOKEN" in k.upper())
+        )
+
         # Проверяем настройки до запуска приложения.
         if not BOT_TOKEN:
             raise RuntimeError(
@@ -547,9 +562,7 @@ async def lifespan(app: FastAPI):
         if not DATABASE_URL:
             raise RuntimeError(
                 "Не задан DATABASE_URL в переменных окружения Railway"
-            )
-
-        if not WEBAPP_URL:
+            )        if not WEBAPP_URL:
             raise RuntimeError(
                 "Не задан WEBAPP_URL в переменных окружения Railway"
             )
