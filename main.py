@@ -8,6 +8,7 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qsl
 
@@ -25,77 +26,183 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-logging.basicConfig(level=logging.INFO)
+
+# ---------------------------------------------------------------------------
+# Настройки и переменные окружения
+# ---------------------------------------------------------------------------
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
 logger = logging.getLogger("pashot")
+
+BASE_DIR = Path(__file__).resolve().parent
+INDEX_FILE = BASE_DIR / "index.html"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
-OWNER_ID = int(os.getenv("OWNER_ID", "495931003"))
-QR_SECRET = os.getenv("QR_SECRET", secrets.token_hex(32))
+
+try:
+    OWNER_ID = int(os.getenv("OWNER_ID", "495931003").strip())
+except ValueError as exc:
+    raise RuntimeError("Переменная OWNER_ID должна содержать числовой Telegram ID") from exc
+
+# QR_SECRET желательно задать отдельной переменной Railway.
+# Если она не задана, используем стабильный ключ, производный от BOT_TOKEN.
+# В отличие от secrets.token_hex() при каждом запуске, такой ключ не меняется
+# при перезапуске одного и того же Deployment.
+_configured_qr_secret = os.getenv("QR_SECRET", "").strip()
+QR_SECRET = (
+    _configured_qr_secret
+    or hashlib.sha256(f"{BOT_TOKEN}:pashot-qr".encode("utf-8")).hexdigest()
+)
 
 CAFE_LOCATION = "г. Анапа, ул. Горького, 6"
 CAFE_NAME = "ПАШОТ — ВКУСНО ЗДЕСЬ"
 
 pool: Optional[asyncpg.Pool] = None
 bot: Optional[Bot] = None
+
 dp = Dispatcher()
 router = Router()
 
 
-# --- Проверка подписи Telegram WebApp initData ---
+# ---------------------------------------------------------------------------
+# Проверка подписи Telegram WebApp initData
+# ---------------------------------------------------------------------------
+
 def verify_telegram_init_data(init_data: str) -> dict:
     if not init_data or not BOT_TOKEN:
-        raise HTTPException(status_code=401, detail="Отсутствуют данные авторизации Telegram")
+        raise HTTPException(
+            status_code=401,
+            detail="Отсутствуют данные авторизации Telegram",
+        )
+
     parsed = dict(parse_qsl(init_data, keep_blank_values=True))
     received_hash = parsed.pop("hash", None)
-    if not received_hash:
-        raise HTTPException(status_code=401, detail="Некорректная подпись Telegram")
 
-    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
-    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
-    calculated_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+    if not received_hash:
+        raise HTTPException(
+            status_code=401,
+            detail="Некорректная подпись Telegram",
+        )
+
+    data_check_string = "\n".join(
+        f"{key}={value}" for key, value in sorted(parsed.items())
+    )
+
+    secret_key = hmac.new(
+        b"WebAppData",
+        BOT_TOKEN.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+
+    calculated_hash = hmac.new(
+        secret_key,
+        data_check_string.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
     if not hmac.compare_digest(calculated_hash, received_hash):
-        raise HTTPException(status_code=401, detail="Ошибка проверки подписи Telegram")
+        raise HTTPException(
+            status_code=401,
+            detail="Ошибка проверки подписи Telegram",
+        )
 
-    auth_date = int(parsed.get("auth_date", "0"))
-    if time.time() - auth_date > 86400:
-        raise HTTPException(status_code=401, detail="Сессия устарела, откройте карту заново")
+    try:
+        auth_date = int(parsed.get("auth_date", "0"))
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=401,
+            detail="Некорректная дата авторизации Telegram",
+        )
+
+    now = int(time.time())
+
+    if auth_date <= 0 or auth_date > now + 60 or now - auth_date > 86400:
+        raise HTTPException(
+            status_code=401,
+            detail="Сессия устарела, откройте карту заново",
+        )
 
     user_raw = parsed.get("user")
     if not user_raw:
-        raise HTTPException(status_code=401, detail="Данные пользователя не переданы")
-    return json.loads(user_raw)
+        raise HTTPException(
+            status_code=401,
+            detail="Данные пользователя не переданы",
+        )
+
+    try:
+        return json.loads(user_raw)
+    except json.JSONDecodeError:
+        raise HTTPException(
+            status_code=401,
+            detail="Некорректные данные пользователя Telegram",
+        )
 
 
-# --- Генерация и проверка динамического QR-кода (срок жизни 45 сек) ---
+# ---------------------------------------------------------------------------
+# Генерация и проверка динамического QR-кода
+# ---------------------------------------------------------------------------
+
 def make_qr_token(tg_id: int) -> str:
-    ts = int(time.time())
+    timestamp = int(time.time())
     nonce = secrets.token_hex(4)
-    payload = f"{tg_id}:{ts}:{nonce}"
-    sig = hmac.new(QR_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()[:16]
-    return f"PSH:{payload}:{sig}"
+    payload = f"{tg_id}:{timestamp}:{nonce}"
+
+    signature = hmac.new(
+        QR_SECRET.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+
+    return f"PSH:{payload}:{signature}"
 
 
 def verify_qr_token(token: str) -> int:
     try:
-        prefix, tg_str, ts_str, nonce, sig = token.strip().split(":")
+        prefix, tg_str, timestamp_str, nonce, signature = token.strip().split(":")
+
         if prefix != "PSH":
             raise ValueError("Bad prefix")
-        payload = f"{tg_str}:{ts_str}:{nonce}"
-        expected = hmac.new(QR_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()[:16]
-        if not hmac.compare_digest(sig, expected):
+
+        payload = f"{tg_str}:{timestamp_str}:{nonce}"
+        expected_signature = hmac.new(
+            QR_SECRET.encode("utf-8"),
+            payload.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:16]
+
+        if not hmac.compare_digest(signature, expected_signature):
             raise ValueError("Bad signature")
-        if abs(time.time() - int(ts_str)) > 60:
-            raise ValueError("QR-код устарел (скриншоты не принимаются). Попросите гостя обновить экран.")
+
+        if abs(time.time() - int(timestamp_str)) > 60:
+            raise ValueError(
+                "QR-код устарел (скриншоты не принимаются). "
+                "Попросите гостя обновить экран."
+            )
+
         return int(tg_str)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e) if "QR-код" in str(e) else "Недействительный QR-код")
+
+    except ValueError as exc:
+        message = (
+            str(exc)
+            if "QR-код" in str(exc)
+            else "Недействительный QR-код"
+        )
+        raise HTTPException(status_code=400, detail=message)
 
 
-# --- Инициализация таблиц PostgreSQL ---
-async def init_db():
+# ---------------------------------------------------------------------------
+# Инициализация таблиц PostgreSQL
+# ---------------------------------------------------------------------------
+
+async def init_db() -> None:
+    if pool is None:
+        raise RuntimeError("Подключение к PostgreSQL ещё не создано")
+
     async with pool.acquire() as conn:
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -128,7 +235,7 @@ async def init_db():
                 staff_tg_id BIGINT NOT NULL,
                 staff_name TEXT NOT NULL,
                 staff_role TEXT NOT NULL,
-                action_type TEXT NOT NULL, -- 'stamp', 'gift', 'adjust'
+                action_type TEXT NOT NULL,
                 delta INT NOT NULL,
                 receipt_ref TEXT,
                 reason TEXT,
@@ -144,9 +251,15 @@ async def init_db():
                 id INT PRIMARY KEY DEFAULT 1,
                 stamps_required INT NOT NULL DEFAULT 5,
                 gift_title TEXT NOT NULL DEFAULT '6-й кофейный напиток с собой в подарок',
-                rules_text TEXT NOT NULL DEFAULT '1 кофе с собой = 1 штамп. Накопите 5 штампов и получите 6-й кофейный напиток в подарок! После получения подарка цикл штампов начинается заново. Точка действия: г. Анапа, ул. Горького, 6.',
+                rules_text TEXT NOT NULL DEFAULT
+                    '1 кофе с собой = 1 штамп. Накопите 5 штампов и получите 6-й кофейный напиток в подарок! После получения подарка цикл штампов начинается заново. Точка действия: г. Анапа, ул. Горького, 6.',
                 miss_days INT NOT NULL DEFAULT 10,
-                miss_text TEXT NOT NULL DEFAULT 'Давно вас не видели в ПАШОТ! 🧡\n\nУ нас всегда есть повод встретиться: любимые завтраки, вкусный кофе и приятная атмосфера.\n\nЗаглядывайте в гости — для вас приготовлен небольшой бонус!',
+                miss_text TEXT NOT NULL DEFAULT
+                    'Давно вас не видели в ПАШОТ! 🧡
+
+У нас всегда есть повод встретиться: любимые завтраки, вкусный кофе и приятная атмосфера.
+
+Заглядывайте в гости — для вас приготовлен небольшой бонус!',
                 cooldown_seconds INT NOT NULL DEFAULT 120
             );
 
@@ -163,22 +276,28 @@ async def init_db():
                 used_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
         """)
+
         await conn.execute("""
-            INSERT INTO settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+            INSERT INTO settings (id)
+            VALUES (1)
+            ON CONFLICT (id) DO NOTHING;
         """)
+
         await conn.execute("""
             INSERT INTO staff (tg_id, full_name, role, active)
             VALUES ($1, 'Владелец ПАШОТ', 'owner', TRUE)
-            ON CONFLICT (tg_id) DO UPDATE SET role = 'owner', active = TRUE;
+            ON CONFLICT (tg_id)
+            DO UPDATE SET role = 'owner', active = TRUE;
         """, OWNER_ID)
 
 
-async def ensure_user(conn, tg_user: dict) -> asyncpg.Record:
+async def ensure_user(conn: asyncpg.Connection, tg_user: dict) -> asyncpg.Record:
     tg_id = int(tg_user["id"])
     first_name = tg_user.get("first_name", "Гость")
-    last_name = tg_user.get("last_name", "")
-    username = tg_user.get("username", "")
+    last_name = tg_user.get("last_name", "") or ""
+    username = tg_user.get("username", "") or ""
     card_code = f"PSH-{str(tg_id)[-6:]}"
+
     await conn.execute("""
         INSERT INTO users (tg_id, username, first_name, last_name, card_code)
         VALUES ($1, $2, $3, $4, $5)
@@ -187,21 +306,38 @@ async def ensure_user(conn, tg_user: dict) -> asyncpg.Record:
             first_name = EXCLUDED.first_name,
             last_name = EXCLUDED.last_name;
     """, tg_id, username, first_name, last_name, card_code)
-    return await conn.fetchrow("SELECT * FROM users WHERE tg_id = $1", tg_id)
+
+    return await conn.fetchrow(
+        "SELECT * FROM users WHERE tg_id = $1",
+        tg_id,
+    )
 
 
-async def get_role(conn, tg_id: int) -> str:
+async def get_role(conn: asyncpg.Connection, tg_id: int) -> str:
     if tg_id == OWNER_ID:
         return "owner"
-    row = await conn.fetchrow("SELECT role, active FROM staff WHERE tg_id = $1", tg_id)
+
+    row = await conn.fetchrow(
+        "SELECT role, active FROM staff WHERE tg_id = $1",
+        tg_id,
+    )
+
     if row and row["active"]:
         return row["role"]
+
     return "guest"
 
 
-# --- Telegram-бот: старт, согласие, отписка ---
+# ---------------------------------------------------------------------------
+# Telegram-бот: старт, согласие, отписка
+# ---------------------------------------------------------------------------
+
 @router.message(CommandStart())
 async def cmd_start(message: Message):
+    if pool is None:
+        await message.answer("Сервис временно запускается. Попробуйте ещё раз позже.")
+        return
+
     async with pool.acquire() as conn:
         user = await ensure_user(conn, {
             "id": message.from_user.id,
@@ -211,10 +347,21 @@ async def cmd_start(message: Message):
         })
 
     if user["consent_marketing"] is None:
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Согласен получать бонусы и новости", callback_data="consent_yes")],
-            [InlineKeyboardButton(text="Без рассылок, только карта", callback_data="consent_no")],
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Согласен получать бонусы и новости",
+                    callback_data="consent_yes",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Без рассылок, только карта",
+                    callback_data="consent_no",
+                )
+            ],
         ])
+
         await message.answer(
             f"Добро пожаловать в <b>{CAFE_NAME}</b>! ☕\n"
             f"📍 {CAFE_LOCATION}\n\n"
@@ -222,125 +369,321 @@ async def cmd_start(message: Message):
             "• <b>1 кофе с собой = 1 штамп</b>\n"
             "• <b>5 штампов = 6-й кофе в подарок</b>\n\n"
             "Разрешите отправлять вам персональные бонусы и напоминания от кафе?",
-            reply_markup=kb,
+            reply_markup=keyboard,
             parse_mode="HTML",
         )
     else:
         await send_card_button(message)
 
 
-async def send_card_button(target):
-    url = WEBAPP_URL or "https://example.com"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="☕ Открыть карту гостя", web_app=WebAppInfo(url=url))]
+async def send_card_button(target) -> None:
+    if not WEBAPP_URL:
+        text = "Карта гостя временно недоступна. Попробуйте немного позже."
+        if isinstance(target, CallbackQuery):
+            await target.message.answer(text)
+        else:
+            await target.answer(text)
+        return
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="☕ Открыть карту гостя",
+                web_app=WebAppInfo(url=WEBAPP_URL),
+            )
+        ]
     ])
+
     text = f"<b>{CAFE_NAME}</b>\nВаша персональная карта гостя готова:"
+
     if isinstance(target, CallbackQuery):
-        await target.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await target.message.answer(
+            text,
+            reply_markup=keyboard,
+            parse_mode="HTML",
+        )
     else:
-        await target.answer(text, reply_markup=kb, parse_mode="HTML")
+        await target.answer(
+            text,
+            reply_markup=keyboard,
+            parse_mode="HTML",
+        )
 
 
 @router.callback_query(F.data.in_({"consent_yes", "consent_no"}))
 async def cb_consent(call: CallbackQuery):
+    if pool is None:
+        await call.answer("Сервис временно недоступен", show_alert=True)
+        return
+
     agreed = call.data == "consent_yes"
+
     async with pool.acquire() as conn:
         await conn.execute("""
-            UPDATE users SET consent_marketing = $1, consent_updated_at = NOW()
+            UPDATE users
+            SET consent_marketing = $1, consent_updated_at = NOW()
             WHERE tg_id = $2
         """, agreed, call.from_user.id)
+
     await call.answer("Выбор сохранён!")
     await send_card_button(call)
 
 
 @router.callback_query(F.data == "unsubscribe_miss")
 async def cb_unsubscribe(call: CallbackQuery):
+    if pool is None:
+        await call.answer("Сервис временно недоступен", show_alert=True)
+        return
+
     async with pool.acquire() as conn:
         await conn.execute("""
-            UPDATE users SET consent_marketing = FALSE, consent_updated_at = NOW()
+            UPDATE users
+            SET consent_marketing = FALSE, consent_updated_at = NOW()
             WHERE tg_id = $1
         """, call.from_user.id)
+
     await call.answer("Вы отписались от рассылок", show_alert=True)
     await call.message.edit_reply_markup(reply_markup=None)
 
 
-# --- Фоновая рассылка «Скучаем» ---
-async def miss_you_worker():
+# ---------------------------------------------------------------------------
+# Фоновая рассылка «Скучаем»
+# ---------------------------------------------------------------------------
+
+async def miss_you_worker() -> None:
     while True:
         try:
-            await asyncio.sleep(3600)  # проверка каждый час
-            if not pool or not bot:
+            await asyncio.sleep(3600)
+
+            if pool is None or bot is None:
                 continue
+
             async with pool.acquire() as conn:
-                cfg = await conn.fetchrow("SELECT * FROM settings WHERE id = 1")
+                cfg = await conn.fetchrow(
+                    "SELECT * FROM settings WHERE id = 1"
+                )
+
+                if cfg is None:
+                    continue
+
                 guests = await conn.fetch("""
-                    SELECT tg_id FROM users
+                    SELECT tg_id
+                    FROM users
                     WHERE consent_marketing = TRUE
                       AND last_visit_at IS NOT NULL
                       AND last_visit_at < NOW() - ($1 || ' days')::INTERVAL
-                      AND (last_miss_sent_at IS NULL OR last_miss_sent_at < NOW() - ($1 || ' days')::INTERVAL)
+                      AND (
+                          last_miss_sent_at IS NULL
+                          OR last_miss_sent_at < NOW() - ($1 || ' days')::INTERVAL
+                      )
                     LIMIT 30
                 """, str(cfg["miss_days"]))
 
-                kb = InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="☕ Открыть карту гостя", web_app=WebAppInfo(url=WEBAPP_URL or "https://example.com"))],
-                    [InlineKeyboardButton(text="Отписаться от напоминаний", callback_data="unsubscribe_miss")],
+                keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="☕ Открыть карту гостя",
+                            web_app=WebAppInfo(url=WEBAPP_URL),
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="Отписаться от напоминаний",
+                            callback_data="unsubscribe_miss",
+                        )
+                    ],
                 ])
 
-                for g in guests:
+                for guest in guests:
                     try:
-                        await bot.send_message(g["tg_id"], cfg["miss_text"], reply_markup=kb)
-                        await conn.execute("UPDATE users SET last_miss_sent_at = NOW() WHERE tg_id = $1", g["tg_id"])
+                        await bot.send_message(
+                            guest["tg_id"],
+                            cfg["miss_text"],
+                            reply_markup=keyboard,
+                        )
+
+                        await conn.execute("""
+                            UPDATE users
+                            SET last_miss_sent_at = NOW()
+                            WHERE tg_id = $1
+                        """, guest["tg_id"])
+
                         await asyncio.sleep(0.3)
-                    except Exception as send_err:
-                        logger.warning(f"Не удалось отправить {g['tg_id']}: {send_err}")
-        except Exception as e:
-            logger.error(f"Ошибка фоновой рассылки: {e}")
+
+                    except Exception:
+                        logger.exception(
+                            "Не удалось отправить напоминание пользователю %s",
+                            guest["tg_id"],
+                        )
+
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Ошибка фоновой рассылки")
 
 
-# --- Жизненный цикл FastAPI + запуск бота ---
+# Регистрируем роутер один раз при загрузке приложения.
+dp.include_router(router)
+
+
+# ---------------------------------------------------------------------------
+# Жизненный цикл FastAPI + запуск бота
+# ---------------------------------------------------------------------------
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global pool, bot
-    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
-    await init_db()
-       dp.include_router(router)
 
-    print("TOKEN EXISTS:", bool(BOT_TOKEN))
-    print("TOKEN LENGTH:", len(BOT_TOKEN))
-    print("TOKEN COLONS:", BOT_TOKEN.count(":"))
+    polling_task = None
+    worker_task = None
 
-    bot = Bot(token=BOT_TOKEN)
-    polling_task = asyncio.create_task(dp.start_polling(bot))
-    worker_task = asyncio.create_task(miss_you_worker())    yield
-    polling_task.cancel()
-    worker_task.cancel()
-    await bot.session.close()
-    await pool.close()
+    try:
+        # Проверяем настройки до запуска приложения.
+        if not BOT_TOKEN:
+            raise RuntimeError(
+                "Не задан BOT_TOKEN в переменных окружения Railway"
+            )
+
+        if not DATABASE_URL:
+            raise RuntimeError(
+                "Не задан DATABASE_URL в переменных окружения Railway"
+            )
+
+        if not WEBAPP_URL:
+            raise RuntimeError(
+                "Не задан WEBAPP_URL в переменных окружения Railway"
+            )
+
+        if not WEBAPP_URL.startswith("https://"):
+            raise RuntimeError(
+                "WEBAPP_URL должен начинаться с https://"
+            )
+
+        if not QR_SECRET:
+            raise RuntimeError(
+                "Не удалось сформировать QR_SECRET"
+            )
+
+        logger.info(
+            "BOT_TOKEN: configured=%s, length=%s, colons=%s",
+            bool(BOT_TOKEN),
+            len(BOT_TOKEN),
+            BOT_TOKEN.count(":"),
+        )
+
+        # Создаём бота и проверяем токен запросом к Telegram.
+        bot = Bot(token=BOT_TOKEN)
+        bot_info = await bot.get_me()
+        logger.info(
+            "Telegram bot authorization successful: @%s",
+            bot_info.username,
+        )
+
+        # Подключаем базу и создаём необходимые таблицы.
+        pool = await asyncpg.create_pool(
+            DATABASE_URL,
+            min_size=1,
+            max_size=10,
+        )
+        await init_db()
+        logger.info("PostgreSQL connection and database initialization successful")
+
+        # Запускаем polling и фоновую рассылку.
+        polling_task = asyncio.create_task(
+            dp.start_polling(bot),
+            name="telegram-polling",
+        )
+        worker_task = asyncio.create_task(
+            miss_you_worker(),
+            name="miss-you-worker",
+        )
+
+        logger.info("PASHOT application started successfully")
+        yield
+
+    finally:
+        # Останавливаем фоновые задачи при выключении приложения
+        # или при ошибке во время запуска.
+        tasks = [
+            task
+            for task in (polling_task, worker_task)
+            if task is not None
+        ]
+
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        if bot is not None:
+            try:
+                await bot.session.close()
+            except Exception:
+                logger.exception("Ошибка при закрытии сессии Telegram")
+            bot = None
+
+        if pool is not None:
+            try:
+                await pool.close()
+            except Exception:
+                logger.exception("Ошибка при закрытии PostgreSQL pool")
+            pool = None
+
+        logger.info("PASHOT application stopped")
 
 
 app = FastAPI(lifespan=lifespan)
 
 
+# ---------------------------------------------------------------------------
+# Главная страница Mini App
+# ---------------------------------------------------------------------------
+
 @app.get("/")
 async def index():
-    return FileResponse("index.html")
+    if not INDEX_FILE.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Файл index.html не найден в проекте",
+        )
+
+    return FileResponse(str(INDEX_FILE))
 
 
-# --- API для Mini App ---
+# ---------------------------------------------------------------------------
+# API для Mini App
+# ---------------------------------------------------------------------------
+
 @app.get("/api/me")
 async def api_me(x_telegram_init_data: str = Header(default="")):
     tg_user = verify_telegram_init_data(x_telegram_init_data)
+
+    if pool is None:
+        raise HTTPException(status_code=503, detail="База данных недоступна")
+
     async with pool.acquire() as conn:
         user = await ensure_user(conn, tg_user)
         role = await get_role(conn, user["tg_id"])
-        cfg = await conn.fetchrow("SELECT * FROM settings WHERE id = 1")
+        cfg = await conn.fetchrow(
+            "SELECT * FROM settings WHERE id = 1"
+        )
+
         history = await conn.fetch("""
             SELECT action_type, delta, staff_name, reason, created_at
-            FROM transactions WHERE guest_tg_id = $1
-            ORDER BY created_at DESC LIMIT 20
+            FROM transactions
+            WHERE guest_tg_id = $1
+            ORDER BY created_at DESC
+            LIMIT 20
         """, user["tg_id"])
-        promos = await conn.fetch("SELECT id, title, description FROM promos WHERE active = TRUE ORDER BY id DESC")
+
+        promos = await conn.fetch("""
+            SELECT id, title, description
+            FROM promos
+            WHERE active = TRUE
+            ORDER BY id DESC
+        """)
 
     return {
         "user": {
@@ -354,10 +697,13 @@ async def api_me(x_telegram_init_data: str = Header(default="")):
         },
         "role": role,
         "qr_token": make_qr_token(user["tg_id"]),
-        "settings": dict(cfg),
-        "history": [dict(h) for h in history],
-        "promos": [dict(p) for p in promos],
-        "cafe": {"name": CAFE_NAME, "location": CAFE_LOCATION},
+        "settings": dict(cfg) if cfg else {},
+        "history": [dict(item) for item in history],
+        "promos": [dict(item) for item in promos],
+        "cafe": {
+            "name": CAFE_NAME,
+            "location": CAFE_LOCATION,
+        },
     }
 
 
@@ -366,13 +712,22 @@ class ConsentReq(BaseModel):
 
 
 @app.post("/api/consent")
-async def api_consent(body: ConsentReq, x_telegram_init_data: str = Header(default="")):
+async def api_consent(
+    body: ConsentReq,
+    x_telegram_init_data: str = Header(default=""),
+):
     tg_user = verify_telegram_init_data(x_telegram_init_data)
+
+    if pool is None:
+        raise HTTPException(status_code=503, detail="База данных недоступна")
+
     async with pool.acquire() as conn:
         await conn.execute("""
-            UPDATE users SET consent_marketing = $1, consent_updated_at = NOW()
+            UPDATE users
+            SET consent_marketing = $1, consent_updated_at = NOW()
             WHERE tg_id = $2
         """, body.consent, int(tg_user["id"]))
+
     return {"ok": True}
 
 
@@ -387,32 +742,67 @@ class LookupReq(BaseModel):
 
 
 @app.post("/api/staff/lookup")
-async def staff_lookup(body: LookupReq, x_telegram_init_data: str = Header(default="")):
+async def staff_lookup(
+    body: LookupReq,
+    x_telegram_init_data: str = Header(default=""),
+):
     tg_user = verify_telegram_init_data(x_telegram_init_data)
     staff_id = int(tg_user["id"])
+
+    if pool is None:
+        raise HTTPException(status_code=503, detail="База данных недоступна")
+
     async with pool.acquire() as conn:
         role = await get_role(conn, staff_id)
-        if role not in ("owner", "barista", "waiter"):
-            raise HTTPException(status_code=403, detail="Нет прав сотрудника")
 
-        q = body.query.strip()
-        if q.startswith("PSH:"):
-            guest_id = verify_qr_token(q)
-            guest = await conn.fetchrow("SELECT * FROM users WHERE tg_id = $1", guest_id)
+        if role not in ("owner", "barista", "waiter"):
+            raise HTTPException(
+                status_code=403,
+                detail="Нет прав сотрудника",
+            )
+
+        query = body.query.strip()
+
+        if query.startswith("PSH:"):
+            guest_id = verify_qr_token(query)
+            guest = await conn.fetchrow(
+                "SELECT * FROM users WHERE tg_id = $1",
+                guest_id,
+            )
         else:
             if role == "barista":
-                raise HTTPException(status_code=403, detail="Бариста сканирует только QR-код гостя")
+                raise HTTPException(
+                    status_code=403,
+                    detail="Бариста сканирует только QR-код гостя",
+                )
+
             guest = await conn.fetchrow("""
-                SELECT * FROM users
-                WHERE UPPER(card_code) = UPPER($1) OR first_name ILIKE $2
-                ORDER BY last_visit_at DESC NULLS LAST LIMIT 1
-            """, q, f"%{q}%")
+                SELECT *
+                FROM users
+                WHERE UPPER(card_code) = UPPER($1)
+                   OR first_name ILIKE $2
+                ORDER BY last_visit_at DESC NULLS LAST
+                LIMIT 1
+            """, query, f"%{query}%")
 
         if not guest:
-            raise HTTPException(status_code=404, detail="Карта гостя не найдена")
+            raise HTTPException(
+                status_code=404,
+                detail="Карта гостя не найдена",
+            )
 
-        cfg = await conn.fetchrow("SELECT * FROM settings WHERE id = 1")
+        cfg = await conn.fetchrow(
+            "SELECT * FROM settings WHERE id = 1"
+        )
+
+        if cfg is None:
+            raise HTTPException(
+                status_code=500,
+                detail="Настройки программы лояльности не найдены",
+            )
+
         gift_available = guest["stamps"] >= cfg["stamps_required"]
+
         return {
             "guest": {
                 "tg_id": guest["tg_id"],
@@ -435,111 +825,291 @@ class StampActionReq(BaseModel):
 
 
 @app.post("/api/staff/action")
-async def staff_action(body: StampActionReq, x_telegram_init_data: str = Header(default="")):
+async def staff_action(
+    body: StampActionReq,
+    x_telegram_init_data: str = Header(default=""),
+):
     tg_user = verify_telegram_init_data(x_telegram_init_data)
     staff_id = int(tg_user["id"])
+
+    if pool is None:
+        raise HTTPException(status_code=503, detail="База данных недоступна")
+
     async with pool.acquire() as conn:
         role = await get_role(conn, staff_id)
-        if role not in ("owner", "barista", "waiter"):
-            raise HTTPException(status_code=403, detail="Нет прав сотрудника")
 
-        staff_row = await conn.fetchrow("SELECT full_name FROM staff WHERE tg_id = $1", staff_id)
-        staff_name = staff_row["full_name"] if staff_row else tg_user.get("first_name", "Сотрудник")
+        if role not in ("owner", "barista", "waiter"):
+            raise HTTPException(
+                status_code=403,
+                detail="Нет прав сотрудника",
+            )
+
+        staff_row = await conn.fetchrow(
+            "SELECT full_name FROM staff WHERE tg_id = $1",
+            staff_id,
+        )
+        staff_name = (
+            staff_row["full_name"]
+            if staff_row
+            else tg_user.get("first_name", "Сотрудник")
+        )
 
         async with conn.transaction():
             if body.qr_nonce:
-                exists = await conn.fetchval("SELECT 1 FROM used_nonces WHERE nonce = $1", body.qr_nonce)
+                exists = await conn.fetchval(
+                    "SELECT 1 FROM used_nonces WHERE nonce = $1",
+                    body.qr_nonce,
+                )
+
                 if exists:
-                    raise HTTPException(status_code=400, detail="Этот QR-код уже использован (защита от дублей)")
-                await conn.execute("INSERT INTO used_nonces (nonce) VALUES ($1)", body.qr_nonce)
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Этот QR-код уже использован (защита от дублей)",
+                    )
 
-            guest = await conn.fetchrow("SELECT * FROM users WHERE tg_id = $1 FOR UPDATE", body.guest_tg_id)
+                await conn.execute(
+                    "INSERT INTO used_nonces (nonce) VALUES ($1)",
+                    body.qr_nonce,
+                )
+
+            guest = await conn.fetchrow("""
+                SELECT *
+                FROM users
+                WHERE tg_id = $1
+                FOR UPDATE
+            """, body.guest_tg_id)
+
             if not guest:
-                raise HTTPException(status_code=404, detail="Гость не найден")
+                raise HTTPException(
+                    status_code=404,
+                    detail="Гость не найден",
+                )
 
-            cfg = await conn.fetchrow("SELECT * FROM settings WHERE id = 1")
+            cfg = await conn.fetchrow(
+                "SELECT * FROM settings WHERE id = 1"
+            )
+
+            if cfg is None:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Настройки программы лояльности не найдены",
+                )
 
             if body.action == "add_stamp":
                 last_stamp = await conn.fetchval("""
-                    SELECT created_at FROM transactions
-                    WHERE guest_tg_id = $1 AND action_type = 'stamp'
-                    ORDER BY created_at DESC LIMIT 1
+                    SELECT created_at
+                    FROM transactions
+                    WHERE guest_tg_id = $1
+                      AND action_type = 'stamp'
+                    ORDER BY created_at DESC
+                    LIMIT 1
                 """, body.guest_tg_id)
-                if last_stamp and (datetime.now(timezone.utc) - last_stamp).total_seconds() < cfg["cooldown_seconds"]:
-                    raise HTTPException(status_code=400, detail="Слишком частое начисление по одной карте. Подождите пару минут.")
+
+                if (
+                    last_stamp
+                    and (
+                        datetime.now(timezone.utc) - last_stamp
+                    ).total_seconds() < cfg["cooldown_seconds"]
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "Слишком частое начисление по одной карте. "
+                            "Подождите пару минут."
+                        ),
+                    )
 
                 if guest["stamps"] >= cfg["stamps_required"]:
-                    raise HTTPException(status_code=400, detail="У гостя уже накоплено 5 штампов — сначала выдайте 6-й кофе в подарок!")
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "У гостя уже накоплено 5 штампов — "
+                            "сначала выдайте 6-й кофе в подарок!"
+                        ),
+                    )
 
                 receipt = body.receipt_ref.strip()
+
                 if receipt:
-                    dup = await conn.fetchval("SELECT 1 FROM transactions WHERE receipt_ref = $1", receipt)
-                    if dup:
-                        raise HTTPException(status_code=400, detail="По этому номеру чека штамп уже начислялся!")
+                    duplicate = await conn.fetchval(
+                        "SELECT 1 FROM transactions WHERE receipt_ref = $1",
+                        receipt,
+                    )
+
+                    if duplicate:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="По этому номеру чека штамп уже начислялся!",
+                        )
 
                 new_stamps = guest["stamps"] + 1
+
                 await conn.execute("""
-                    UPDATE users SET stamps = $1, total_stamps = total_stamps + 1, last_visit_at = NOW()
+                    UPDATE users
+                    SET stamps = $1,
+                        total_stamps = total_stamps + 1,
+                        last_visit_at = NOW()
                     WHERE tg_id = $2
                 """, new_stamps, body.guest_tg_id)
+
                 await conn.execute("""
-                    INSERT INTO transactions (guest_tg_id, staff_tg_id, staff_name, staff_role, action_type, delta, receipt_ref, reason)
+                    INSERT INTO transactions (
+                        guest_tg_id,
+                        staff_tg_id,
+                        staff_name,
+                        staff_role,
+                        action_type,
+                        delta,
+                        receipt_ref,
+                        reason
+                    )
                     VALUES ($1, $2, $3, $4, 'stamp', 1, $5, 'Кофе с собой')
                 """, body.guest_tg_id, staff_id, staff_name, role, receipt or None)
 
-                return {"ok": True, "message": f"Начислен 1 штамп! Теперь: {new_stamps}/{cfg['stamps_required']}"}
+                return {
+                    "ok": True,
+                    "message": (
+                        f"Начислен 1 штамп! Теперь: "
+                        f"{new_stamps}/{cfg['stamps_required']}"
+                    ),
+                }
 
-            elif body.action == "redeem_gift":
+            if body.action == "redeem_gift":
                 if guest["stamps"] < cfg["stamps_required"]:
-                    raise HTTPException(status_code=400, detail=f"Недостаточно штампов ({guest['stamps']}/{cfg['stamps_required']})")
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Недостаточно штампов "
+                            f"({guest['stamps']}/{cfg['stamps_required']})"
+                        ),
+                    )
 
                 await conn.execute("""
-                    UPDATE users SET stamps = 0, total_gifts = total_gifts + 1, last_visit_at = NOW()
+                    UPDATE users
+                    SET stamps = 0,
+                        total_gifts = total_gifts + 1,
+                        last_visit_at = NOW()
                     WHERE tg_id = $1
                 """, body.guest_tg_id)
+
                 await conn.execute("""
-                    INSERT INTO transactions (guest_tg_id, staff_tg_id, staff_name, staff_role, action_type, delta, reason)
+                    INSERT INTO transactions (
+                        guest_tg_id,
+                        staff_tg_id,
+                        staff_name,
+                        staff_role,
+                        action_type,
+                        delta,
+                        reason
+                    )
                     VALUES ($1, $2, $3, $4, 'gift', -$5, $6)
-                """, body.guest_tg_id, staff_id, staff_name, role, cfg["stamps_required"], cfg["gift_title"])
+                """, body.guest_tg_id, staff_id, staff_name, role,
+                     cfg["stamps_required"], cfg["gift_title"])
 
-                return {"ok": True, "message": "6-й кофе в подарок выдан! Счётчик штампов обнулён."}
+                return {
+                    "ok": True,
+                    "message": "6-й кофе в подарок выдан! Счётчик штампов обнулён.",
+                }
 
-            raise HTTPException(status_code=400, detail="Неизвестное действие")
+            raise HTTPException(
+                status_code=400,
+                detail="Неизвестное действие",
+            )
 
 
-# --- API Кабинета владельца ---
+# ---------------------------------------------------------------------------
+# API кабинета владельца
+# ---------------------------------------------------------------------------
+
 @app.get("/api/owner/dashboard")
-async def owner_dashboard(x_telegram_init_data: str = Header(default="")):
+async def owner_dashboard(
+    x_telegram_init_data: str = Header(default=""),
+):
     tg_user = verify_telegram_init_data(x_telegram_init_data)
+
+    if pool is None:
+        raise HTTPException(status_code=503, detail="База данных недоступна")
+
     async with pool.acquire() as conn:
         if await get_role(conn, int(tg_user["id"])) != "owner":
-            raise HTTPException(status_code=403, detail="Только для владельца")
+            raise HTTPException(
+                status_code=403,
+                detail="Только для владельца",
+            )
 
-        total_guests = await conn.fetchval("SELECT COUNT(*) FROM users")
-        active_cards = await conn.fetchval("SELECT COUNT(*) FROM users WHERE stamps > 0 OR total_gifts > 0")
-        new_week = await conn.fetchval("SELECT COUNT(*) FROM users WHERE created_at > NOW() - INTERVAL '7 days'")
-        new_month = await conn.fetchval("SELECT COUNT(*) FROM users WHERE created_at > NOW() - INTERVAL '30 days'")
-        loyal_guests = await conn.fetchval("SELECT COUNT(*) FROM users WHERE total_stamps >= 3")
-        total_stamps = await conn.fetchval("SELECT COALESCE(SUM(total_stamps), 0) FROM users")
-        total_gifts = await conn.fetchval("SELECT COALESCE(SUM(total_gifts), 0) FROM users")
-        returned_after_miss = await conn.fetchval("""
-            SELECT COUNT(*) FROM users
-            WHERE last_miss_sent_at IS NOT NULL AND last_visit_at > last_miss_sent_at
+        total_guests = await conn.fetchval(
+            "SELECT COUNT(*) FROM users"
+        )
+        active_cards = await conn.fetchval("""
+            SELECT COUNT(*)
+            FROM users
+            WHERE stamps > 0 OR total_gifts > 0
         """)
-        miss_sent_total = await conn.fetchval("SELECT COUNT(*) FROM users WHERE last_miss_sent_at IS NOT NULL")
+        new_week = await conn.fetchval("""
+            SELECT COUNT(*)
+            FROM users
+            WHERE created_at > NOW() - INTERVAL '7 days'
+        """)
+        new_month = await conn.fetchval("""
+            SELECT COUNT(*)
+            FROM users
+            WHERE created_at > NOW() - INTERVAL '30 days'
+        """)
+        loyal_guests = await conn.fetchval("""
+            SELECT COUNT(*)
+            FROM users
+            WHERE total_stamps >= 3
+        """)
+        total_stamps = await conn.fetchval("""
+            SELECT COALESCE(SUM(total_stamps), 0)
+            FROM users
+        """)
+        total_gifts = await conn.fetchval("""
+            SELECT COALESCE(SUM(total_gifts), 0)
+            FROM users
+        """)
+        returned_after_miss = await conn.fetchval("""
+            SELECT COUNT(*)
+            FROM users
+            WHERE last_miss_sent_at IS NOT NULL
+              AND last_visit_at > last_miss_sent_at
+        """)
+        miss_sent_total = await conn.fetchval("""
+            SELECT COUNT(*)
+            FROM users
+            WHERE last_miss_sent_at IS NOT NULL
+        """)
 
-        staff_list = await conn.fetch("SELECT tg_id, full_name, role, active FROM staff ORDER BY created_at")
+        staff_list = await conn.fetch("""
+            SELECT tg_id, full_name, role, active
+            FROM staff
+            ORDER BY created_at
+        """)
+
         staff_activity = await conn.fetch("""
-            SELECT staff_name, staff_role,
-                   COUNT(*) FILTER (WHERE action_type = 'stamp') AS stamps_given,
-                   COUNT(*) FILTER (WHERE action_type = 'gift') AS gifts_given
+            SELECT
+                staff_name,
+                staff_role,
+                COUNT(*) FILTER (WHERE action_type = 'stamp') AS stamps_given,
+                COUNT(*) FILTER (WHERE action_type = 'gift') AS gifts_given
             FROM transactions
             GROUP BY staff_name, staff_role
         """)
+
         recent_logs = await conn.fetch("""
-            SELECT t.id, u.first_name, u.card_code, t.staff_name, t.action_type, t.delta, t.reason, t.created_at
-            FROM transactions t JOIN users u ON u.tg_id = t.guest_tg_id
-            ORDER BY t.created_at DESC LIMIT 25
+            SELECT
+                t.id,
+                u.first_name,
+                u.card_code,
+                t.staff_name,
+                t.action_type,
+                t.delta,
+                t.reason,
+                t.created_at
+            FROM transactions t
+            JOIN users u ON u.tg_id = t.guest_tg_id
+            ORDER BY t.created_at DESC
+            LIMIT 25
         """)
 
     return {
@@ -549,15 +1119,19 @@ async def owner_dashboard(x_telegram_init_data: str = Header(default="")):
             "new_week": new_week,
             "new_month": new_month,
             "loyal_guests": loyal_guests,
-            "avg_frequency": round(total_stamps / total_guests, 2) if total_guests else 0,
+            "avg_frequency": (
+                round(total_stamps / total_guests, 2)
+                if total_guests
+                else 0
+            ),
             "total_stamps": total_stamps,
             "total_gifts": total_gifts,
             "miss_sent_total": miss_sent_total,
             "returned_after_miss": returned_after_miss,
         },
-        "staff": [dict(s) for s in staff_list],
-        "staff_activity": [dict(a) for a in staff_activity],
-        "logs": [dict(l) for l in recent_logs],
+        "staff": [dict(item) for item in staff_list],
+        "staff_activity": [dict(item) for item in staff_activity],
+        "logs": [dict(item) for item in recent_logs],
     }
 
 
@@ -569,16 +1143,38 @@ class StaffManageReq(BaseModel):
 
 
 @app.post("/api/owner/staff")
-async def owner_staff(body: StaffManageReq, x_telegram_init_data: str = Header(default="")):
+async def owner_staff(
+    body: StaffManageReq,
+    x_telegram_init_data: str = Header(default=""),
+):
     tg_user = verify_telegram_init_data(x_telegram_init_data)
+
+    if body.role not in ("owner", "barista", "waiter"):
+        raise HTTPException(
+            status_code=400,
+            detail="Недопустимая роль сотрудника",
+        )
+
+    if pool is None:
+        raise HTTPException(status_code=503, detail="База данных недоступна")
+
     async with pool.acquire() as conn:
         if await get_role(conn, int(tg_user["id"])) != "owner":
-            raise HTTPException(status_code=403, detail="Только для владельца")
+            raise HTTPException(
+                status_code=403,
+                detail="Только для владельца",
+            )
+
         await conn.execute("""
             INSERT INTO staff (tg_id, full_name, role, active)
             VALUES ($1, $2, $3, $4)
-            ON CONFLICT (tg_id) DO UPDATE SET full_name = EXCLUDED.full_name, role = EXCLUDED.role, active = EXCLUDED.active
+            ON CONFLICT (tg_id)
+            DO UPDATE SET
+                full_name = EXCLUDED.full_name,
+                role = EXCLUDED.role,
+                active = EXCLUDED.active
         """, body.tg_id, body.full_name, body.role, body.active)
+
     return {"ok": True}
 
 
@@ -589,23 +1185,65 @@ class AdjustReq(BaseModel):
 
 
 @app.post("/api/owner/adjust")
-async def owner_adjust(body: AdjustReq, x_telegram_init_data: str = Header(default="")):
+async def owner_adjust(
+    body: AdjustReq,
+    x_telegram_init_data: str = Header(default=""),
+):
     tg_user = verify_telegram_init_data(x_telegram_init_data)
+
     if not body.reason.strip():
-        raise HTTPException(status_code=400, detail="Укажите причину корректировки")
+        raise HTTPException(
+            status_code=400,
+            detail="Укажите причину корректировки",
+        )
+
+    if pool is None:
+        raise HTTPException(status_code=503, detail="База данных недоступна")
+
     async with pool.acquire() as conn:
         if await get_role(conn, int(tg_user["id"])) != "owner":
-            raise HTTPException(status_code=403, detail="Только для владельца")
-        guest = await conn.fetchrow("SELECT stamps FROM users WHERE tg_id = $1", body.guest_tg_id)
+            raise HTTPException(
+                status_code=403,
+                detail="Только для владельца",
+            )
+
+        guest = await conn.fetchrow(
+            "SELECT stamps FROM users WHERE tg_id = $1",
+            body.guest_tg_id,
+        )
+
         if not guest:
-            raise HTTPException(status_code=404, detail="Гость не найден")
-        new_val = max(0, guest["stamps"] + body.delta)
-        await conn.execute("UPDATE users SET stamps = $1 WHERE tg_id = $2", new_val, body.guest_tg_id)
+            raise HTTPException(
+                status_code=404,
+                detail="Гость не найден",
+            )
+
+        new_value = max(0, guest["stamps"] + body.delta)
+
         await conn.execute("""
-            INSERT INTO transactions (guest_tg_id, staff_tg_id, staff_name, staff_role, action_type, delta, reason)
+            UPDATE users
+            SET stamps = $1
+            WHERE tg_id = $2
+        """, new_value, body.guest_tg_id)
+
+        await conn.execute("""
+            INSERT INTO transactions (
+                guest_tg_id,
+                staff_tg_id,
+                staff_name,
+                staff_role,
+                action_type,
+                delta,
+                reason
+            )
             VALUES ($1, $2, 'Владелец', 'owner', 'adjust', $3, $4)
-        """, body.guest_tg_id, int(tg_user["id"]), body.delta, body.reason.strip())
-    return {"ok": True, "new_stamps": new_val}
+        """, body.guest_tg_id, int(tg_user["id"]),
+             body.delta, body.reason.strip())
+
+    return {
+        "ok": True,
+        "new_stamps": new_value,
+    }
 
 
 class SettingsReq(BaseModel):
@@ -617,15 +1255,39 @@ class SettingsReq(BaseModel):
 
 
 @app.post("/api/owner/settings")
-async def owner_settings(body: SettingsReq, x_telegram_init_data: str = Header(default="")):
+async def owner_settings(
+    body: SettingsReq,
+    x_telegram_init_data: str = Header(default=""),
+):
     tg_user = verify_telegram_init_data(x_telegram_init_data)
+
+    if body.stamps_required < 1 or body.miss_days < 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Количество штампов и дней должно быть больше нуля",
+        )
+
+    if pool is None:
+        raise HTTPException(status_code=503, detail="База данных недоступна")
+
     async with pool.acquire() as conn:
         if await get_role(conn, int(tg_user["id"])) != "owner":
-            raise HTTPException(status_code=403, detail="Только для владельца")
+            raise HTTPException(
+                status_code=403,
+                detail="Только для владельца",
+            )
+
         await conn.execute("""
-            UPDATE settings SET stamps_required=$1, gift_title=$2, rules_text=$3, miss_days=$4, miss_text=$5
+            UPDATE settings
+            SET stamps_required = $1,
+                gift_title = $2,
+                rules_text = $3,
+                miss_days = $4,
+                miss_text = $5
             WHERE id = 1
-        """, body.stamps_required, body.gift_title, body.rules_text, body.miss_days, body.miss_text)
+        """, body.stamps_required, body.gift_title, body.rules_text,
+             body.miss_days, body.miss_text)
+
     return {"ok": True}
 
 
@@ -634,23 +1296,74 @@ class BroadcastReq(BaseModel):
 
 
 @app.post("/api/owner/broadcast")
-async def owner_broadcast(body: BroadcastReq, x_telegram_init_data: str = Header(default="")):
+async def owner_broadcast(
+    body: BroadcastReq,
+    x_telegram_init_data: str = Header(default=""),
+):
     tg_user = verify_telegram_init_data(x_telegram_init_data)
+
+    if not body.text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Текст рассылки не может быть пустым",
+        )
+
+    if pool is None:
+        raise HTTPException(status_code=503, detail="База данных недоступна")
+
+    if bot is None:
+        raise HTTPException(status_code=503, detail="Telegram-бот недоступен")
+
     async with pool.acquire() as conn:
         if await get_role(conn, int(tg_user["id"])) != "owner":
-            raise HTTPException(status_code=403, detail="Только для владельца")
-        guests = await conn.fetch("SELECT tg_id FROM users WHERE consent_marketing = TRUE")
+            raise HTTPException(
+                status_code=403,
+                detail="Только для владельца",
+            )
+
+        guests = await conn.fetch("""
+            SELECT tg_id
+            FROM users
+            WHERE consent_marketing = TRUE
+        """)
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="☕ Открыть карту гостя",
+                web_app=WebAppInfo(url=WEBAPP_URL),
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="Отписаться от рассылок",
+                callback_data="unsubscribe_miss",
+            )
+        ],
+    ])
 
     sent = 0
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="☕ Открыть карту гостя", web_app=WebAppInfo(url=WEBAPP_URL or "https://example.com"))],
-        [InlineKeyboardButton(text="Отписаться от рассылок", callback_data="unsubscribe_miss")],
-    ])
-    for g in guests:
+    failed = 0
+
+    for guest in guests:
         try:
-            await bot.send_message(g["tg_id"], body.text, reply_markup=kb)
+            await bot.send_message(
+                guest["tg_id"],
+                body.text,
+                reply_markup=keyboard,
+            )
             sent += 1
             await asyncio.sleep(0.25)
+
         except Exception:
-            pass
-    return {"ok": True, "sent": sent}
+            failed += 1
+            logger.exception(
+                "Ошибка массовой рассылки пользователю %s",
+                guest["tg_id"],
+            )
+
+    return {
+        "ok": True,
+        "sent": sent,
+        "failed": failed,
+    }
